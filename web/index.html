@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>恬鸢Codex启动网络环境检测</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<div class="page">
+  <header class="brandbar">
+    <div class="brand">
+      <div><b>恬鸢Codex启动网络环境检测</b><small>CODEX ENV GUARD</small></div>
+    </div>
+    <span class="chip warn" id="top-chip"><i class="dot"></i><span id="top-chip-text">检测中…</span></span>
+  </header>
+
+  <main>
+    <section class="card verdict">
+      <img id="verdict-emote" class="verdict-emote" src="/images/emote-37-check.png" alt="恬鸢表情" />
+      <div class="verdict-text">
+        <h1 id="verdict-title">正在体检…</h1>
+        <p id="verdict-desc">先看看网络出口和 OpenAI 端点通不通。</p>
+        <div class="pills" id="verdict-pills"></div>
+      </div>
+      <div class="verdict-actions">
+        <button id="btn-check" class="btn primary" type="button">🔄 重新检测</button>
+        <button id="btn-open" class="btn green" type="button" disabled>🚀 打开 Codex</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>检测条目</h2>
+        <span class="sub" id="checked-at"></span>
+      </div>
+      <ul id="items" class="items"></ul>
+      <p id="advice" class="advice"></p>
+    </section>
+  </main>
+
+  <footer class="footnote">只监听 127.0.0.1 · 检测只在这台电脑上跑，结果不外传</footer>
+</div>
+<div id="toast" class="toast" role="status"></div>
+<script src="/app.js"></script>
+</body>
+</html>

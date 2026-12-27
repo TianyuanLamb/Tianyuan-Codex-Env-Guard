@@ -1,0 +1,3 @@
+# Optional runtime dependency: used to scale emote images in the desktop UI.
+# The application still runs without it.
+Pillow>=9.0
