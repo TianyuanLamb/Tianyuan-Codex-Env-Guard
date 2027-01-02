@@ -9,6 +9,8 @@ Listens on 127.0.0.1 only; endpoints:
   POST /api/check       → run the check; if it passes and Codex has not been
                           launched during this run, open it automatically
   POST /api/launch      → re-check, then force-open Codex once if it passes
+  POST /api/cleanup     → delete local-proxy variables an older version left
+                          user-wide (user scope only; never Codex's own env)
 All static assets use Cache-Control: no-store, so a reload picks up changes.
 """
 
@@ -36,7 +38,7 @@ import detect  # noqa: E402  detection core in the same directory
 
 APP_TAG = "whale-guard"
 APP_NAME = "恬鸢Codex启动网络环境检测"
-VERSION = "1.1.0"
+VERSION = "1.11.0"
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -190,6 +192,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reject(500, "检测时出错了：%s" % exc)
             if not res["pass"]:
                 return self._json(409, {"ok": False, "message": "环境不通过，已拦下 Codex。", "result": res})
+            return self._json(200, res)
+        if path == "/api/cleanup":
+            try:
+                res = detect.cleanup_global_proxy_env()
+            except Exception as exc:
+                return self._reject(500, "清理时出错了：%s" % exc)
             return self._json(200, res)
         return self._reject(404, "没有这个接口。")
 

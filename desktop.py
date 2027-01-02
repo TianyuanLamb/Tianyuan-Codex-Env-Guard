@@ -274,6 +274,7 @@ class GuardApp:
         self.launched = False
         self.busy = False
         self.result = None
+        self._cleanup_note = ""
         self._images = {}
         self._placed = False
         self._alpha = 0.0
@@ -368,6 +369,12 @@ class GuardApp:
             kind="primary", parent_bg=CARD, font=self.font["button"], width=132,
         )
         self.btn_check.pack(pady=(0, 8))
+        self.btn_clean = RoundButton(
+            actions, "清理全局代理", self.run_cleanup,
+            kind="ghost", parent_bg=CARD, font=self.font["button"], width=132,
+        )
+        self.btn_clean.pack(pady=(0, 8))
+        self.btn_clean.set_enabled(False)
         self.btn_open = RoundButton(
             actions, "打开 Codex", lambda: self.run_check(open_mode=True),
             kind="green", parent_bg=CARD, font=self.font["button"], width=132,
@@ -542,9 +549,10 @@ class GuardApp:
         if verdict is not None:
             self.verdict_emote.configure(image=verdict)
 
-    def _set_buttons(self, check_enabled, open_enabled):
+    def _set_buttons(self, check_enabled, open_enabled, clean_enabled=False):
         self.btn_check.set_enabled(check_enabled)
         self.btn_open.set_enabled(open_enabled)
+        self.btn_clean.set_enabled(clean_enabled)
 
     def _render_loading(self):
         self._set_emote("loading")
@@ -646,13 +654,18 @@ class GuardApp:
             self._render_item(item)
 
         advice = verdict.get("advice") or ""
+        if self._cleanup_note:
+            advice = (advice + " " + self._cleanup_note).strip()
+            self._cleanup_note = ""
         if advice:
             self.advice_label.configure(text=advice)
             self.advice_label.pack(fill="x", pady=(10, 0))
         else:
             self.advice_label.pack_forget()
 
-        self._set_buttons(True, passed)
+        global_env = (result.get("proxy") or {}).get("global") or {}
+        clean_enabled = bool(global_env.get("polluted")) or not global_env.get("checked", True)
+        self._set_buttons(True, passed, clean_enabled)
         self._fit_window()
         self._maybe_shot()
 
@@ -690,6 +703,29 @@ class GuardApp:
                 target=self._worker, args=(open_mode,), daemon=True
             ).start(),
         )
+
+    def run_cleanup(self):
+        if self.busy:
+            return
+        self.busy = True
+        self._transition(
+            self._render_loading,
+            on_shown=lambda: threading.Thread(
+                target=self._cleanup_worker, daemon=True
+            ).start(),
+        )
+
+    def _cleanup_worker(self):
+        try:
+            res = detect.cleanup_global_proxy_env()
+        except Exception as exc:
+            res = {"ok": False, "removed": [], "detail": "清理失败：%s" % exc}
+        self._cleanup_note = res.get("detail") or ""
+        self.root.after(0, self._after_cleanup)
+
+    def _after_cleanup(self):
+        self.busy = False
+        self.run_check(open_mode=False)
 
     def _worker(self, open_mode):
         try:

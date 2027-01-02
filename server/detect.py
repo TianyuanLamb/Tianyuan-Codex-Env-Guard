@@ -3,6 +3,14 @@
 (formerly "TianYuan Environment Guard").
 
 Uses only the Python 3.9+ standard library; no third-party packages.
+Before probing, the active local proxy port is detected and Codex's proxy
+environment variables (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY, both
+cases) are prepared. They are injected ONLY into the Codex process tree when
+launching it (first login or re-login included) - never written to the user or
+system environment, so DSH, the proxy client and other programs are not
+affected. Persistent local-proxy variables left user-wide by older versions are
+reported as a reminder item (never blocks) and can be cleaned up. The item is
+reported as a reminder that never blocks.
 Checks (the first four decide whether Codex may launch; the last three are
 informational and never change the verdict):
   1. Exit IP lookup (queries ipwho.is / ipapi.co / ip-api.com in order)
@@ -36,6 +44,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+
+import proxy_env
 
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
 
@@ -98,7 +108,10 @@ def _fetch(url: str, timeout: float = TIMEOUT) -> dict:
     )
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # Build a fresh opener each call so proxy variables synced at run time
+        # (HTTP_PROXY / HTTPS_PROXY / NO_PROXY) are picked up immediately.
+        opener = urllib.request.build_opener()
+        with opener.open(req, timeout=timeout) as resp:
             body = resp.read(65536)
             return {
                 "status": resp.status,
@@ -509,6 +522,13 @@ def _pick_icon(passed: bool, login_ok: bool) -> str:
 
 def check_environment() -> dict:
     """Run all checks and return the result dict consumed by the frontend."""
+    # Detect the current local proxy port and apply it to THIS process only
+    # (the guard's own probes need it). Nothing is written to the user or
+    # system environment; Codex gets the variables when the guard launches it.
+    proxy_sync = proxy_env.prepare_proxy_env()
+    global_env = proxy_env.check_global_environment()
+    polluted = list(global_env.get("polluted") or [])
+
     with ThreadPoolExecutor(max_workers=3) as pool:
         fut_ip = pool.submit(lookup_ip)
         fut_auth = pool.submit(probe_auth_endpoint)
@@ -518,6 +538,53 @@ def check_environment() -> dict:
         api_res = fut_api.result()
 
     items = []
+
+    # 0. Proxy env isolation (informational; reminder only, never blocks)
+    if not global_env.get("checked"):
+        why = "；".join(global_env.get("errors") or []) or "读不到用户环境变量"
+        proxy_item = {
+            "key": "proxy_env",
+            "title": "代理环境变量隔离",
+            "status": "warn",
+            "label": "检查失败",
+            "detail": "无法确认用户级环境变量里有没有代理残留：%s。可以点「清理全局代理变量」手动清一次。" % why,
+        }
+    elif polluted:
+        pairs = []
+        polluted_scopes = global_env.get("scopes") or {}
+        for name in polluted:
+            value = global_env.get("entries", {}).get(name.upper(), "")
+            if len(value) > 60:
+                value = value[:57] + "..."
+            scope = "系统级 " if polluted_scopes.get(name.upper()) == "系统" else ""
+            pairs.append("%s%s=%s" % (scope, name, value))
+        proxy_item = {
+            "key": "proxy_env",
+            "title": "代理环境变量隔离",
+            "status": "warn",
+            "label": "发现全局残留",
+            "detail": ("环境变量里发现指向本机代理的变量（%s）：它们会被 DSH、代理软件和其他新程序一起继承，"
+                       "代理不可用时会把这些程序一起带进死端口。点「清理全局代理变量」只删除用户级的这类变量；"
+                       "标注「系统级」的需管理员手动删除。" % "、".join(pairs)),
+        }
+    elif proxy_sync["found"]:
+        proxy_item = {
+            "key": "proxy_env",
+            "title": "代理环境变量隔离",
+            "status": "ok",
+            "label": "全局干净",
+            "detail": ("用户/系统环境变量里没有本机代理变量，不影响 DSH 等程序；启动 Codex 时才单独注入进程环境。"
+                       "%s" % proxy_sync["detail"]),
+        }
+    else:
+        proxy_item = {
+            "key": "proxy_env",
+            "title": "代理环境变量隔离",
+            "status": "warn",
+            "label": "未检测到端口",
+            "detail": proxy_sync["detail"],
+        }
+    items.append(proxy_item)
 
     # 1. Exit IP
     geo = ip_result["data"] if ip_result["ok"] else None
@@ -604,6 +671,21 @@ def check_environment() -> dict:
         advice_parts.append("环境放行后打开 Codex，用 ChatGPT 账号登录一次就行。")
     if history_item["status"] == "warn" and geo.get("ip"):
         advice_parts.append("出口有变化：尽量固定常用出口，别在短时间内频繁切换。")
+    if polluted:
+        scopes = global_env.get("scopes") or {}
+        user_names = [n for n in polluted if scopes.get(n.upper()) != "系统"]
+        system_names = [n for n in polluted if scopes.get(n.upper()) == "系统"]
+        if user_names:
+            advice_parts.append("发现用户级全局代理变量（%s）：会把 DSH 等程序一起带进代理，点「清理全局代理变量」清掉。"
+                                % "、".join(user_names))
+        if system_names:
+            advice_parts.append("发现系统级全局代理变量（%s）：需要管理员手动删除，否则仍会影响新程序。"
+                                % "、".join(system_names))
+    elif not global_env.get("checked"):
+        advice_parts.append("读不了用户环境变量，没法确认有没有全局代理残留，可以点「清理全局代理变量」试一次。")
+    elif not proxy_sync["found"]:
+        advice_parts.append("没检测到本机代理端口：Codex 启动时不会注入代理（TUN/全局模式可忽略）；"
+                            "用本地端口代理的先打开代理软件再检测。")
 
     if passed and login["ok"]:
         title = "环境正常，已放行"
@@ -623,6 +705,7 @@ def check_environment() -> dict:
         "verdict": {"title": title, "desc": desc, "advice": advice},
         "ip_info": geo,
         "login": login,
+        "proxy": dict(proxy_sync, **{"global": global_env}),
         "items": items,
     }
 
@@ -646,16 +729,199 @@ def _find_codex_aumid() -> str:
     return CODEX_AUMID
 
 
+_CODEX_CACHE = {"dir_tried": False, "dir": None, "exe_tried": False, "exe": None}
+_CODEX_EXE_NAMES = ("ChatGPT.exe", "Codex.exe", "OpenAI Codex.exe", "OpenAI.Codex.exe")
+_CODEX_EXE_SKIP = ("update", "unins", "crash", "helper", "ffmpeg", "webview", "elevate",
+                   "squirrel", "setup", "install")
+_LAUNCH_SETTLE = 1.0
+
+
+def _codex_install_dir():
+    """Locate the OpenAI.Codex MSIX package folder (cached; None if not found)."""
+    if _CODEX_CACHE["dir_tried"]:
+        return _CODEX_CACHE["dir"]
+    _CODEX_CACHE["dir_tried"] = True
+    folder = ""
+    # 1. Current-user AppModel package repository (fast, no subprocess).
+    try:
+        import winreg
+        base = (r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+                r"\CurrentVersion\AppModel\Repository\Packages")
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, base)
+        try:
+            index = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                index += 1
+                if not sub.startswith("OpenAI.Codex_"):
+                    continue
+                try:
+                    sk = winreg.OpenKey(key, sub)
+                    try:
+                        value = winreg.QueryValueEx(sk, "PackageRootFolder")[0]
+                    finally:
+                        sk.Close()
+                except OSError:
+                    value = ""
+                if isinstance(value, str) and value:
+                    folder = value
+                    break
+        finally:
+            key.Close()
+    except Exception:
+        folder = ""
+    # 2. PowerShell Get-AppxPackage as a fallback.
+    if not folder:
+        try:
+            cmd = ["powershell", "-NoProfile", "-Command",
+                   "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation"]
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            value = (out.stdout or "").strip()
+            if value and os.path.isdir(value):
+                folder = value
+        except Exception:
+            pass
+    _CODEX_CACHE["dir"] = folder or None
+    return _CODEX_CACHE["dir"]
+
+
+def _find_codex_exe():
+    """Find the Codex desktop executable inside the MSIX package folder."""
+    if _CODEX_CACHE["exe_tried"]:
+        return _CODEX_CACHE["exe"]
+    _CODEX_CACHE["exe_tried"] = True
+    folder = _codex_install_dir()
+    exe = None
+    if folder:
+        # Prefer the known executable names, at the package root and one level down.
+        for name in _CODEX_EXE_NAMES:
+            path = os.path.join(folder, name)
+            try:
+                if os.path.isfile(path):
+                    exe = path
+                    break
+            except OSError:
+                pass
+        if not exe:
+            try:
+                for entry in sorted(os.listdir(folder)):
+                    sub = os.path.join(folder, entry)
+                    if not os.path.isdir(sub):
+                        continue
+                    for name in _CODEX_EXE_NAMES:
+                        path = os.path.join(sub, name)
+                        if os.path.isfile(path):
+                            exe = path
+                            break
+                    if exe:
+                        break
+            except OSError:
+                pass
+        if not exe:
+            # Last resort: the largest-looking non-helper .exe directly in the package.
+            try:
+                found = []
+                for entry in os.listdir(folder):
+                    if not entry.lower().endswith(".exe"):
+                        continue
+                    low = entry.lower()
+                    if any(token in low for token in _CODEX_EXE_SKIP):
+                        continue
+                    path = os.path.join(folder, entry)
+                    if os.path.isfile(path):
+                        found.append(path)
+                if found:
+                    exe = sorted(found)[0]
+            except OSError:
+                pass
+    _CODEX_CACHE["exe"] = exe
+    return exe
+
+
+def _running_codex_exe():
+    """Return the exe path of a running Codex package process ('' if none/unknown)."""
+    try:
+        cmd = ["powershell", "-NoProfile", "-Command",
+               "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+               "Where-Object { $_.ExecutablePath -and $_.ExecutablePath -match 'OpenAI\\.Codex' } | "
+               "Select-Object -First 1 -ExpandProperty ExecutablePath"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        return (out.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def cleanup_global_proxy_env() -> dict:
+    """Delete legacy user-wide proxy variables pointing at local proxies."""
+    return proxy_env.clean_global_environment()
+
+
 def launch_codex(dry_run: bool = False) -> dict:
-    """Launch the Codex desktop app. dry_run only simulates the launch."""
+    """Launch the Codex desktop app with proxy variables injected into Codex only.
+
+    dry_run only simulates the launch. The proxy port is re-detected right
+    before the launch (first login / re-login included) and the eight variables
+    are passed only to the Codex child process tree. The user/system
+    environment is never written here, so DSH and other apps stay unaffected.
+    """
     if dry_run:
         return {"ok": True, "dry_run": True, "detail": "演练模式：这次不真正打开 Codex"}
+
+    proxy = proxy_env.prepare_proxy_env()
+    env = proxy_env.build_child_env(proxy["values"])
+    if proxy["found"]:
+        note = "已只向 Codex 进程注入代理 127.0.0.1:%d" % proxy["port"]
+    else:
+        note = "没检测到本机代理端口，未注入代理（TUN/全局模式可忽略）"
+
+    # A running instance keeps the environment it was started with. Do not
+    # silently write user-wide variables to work around that.
+    if _running_codex_exe():
+        try:
+            subprocess.Popen(["explorer.exe", CODEX_AUMID], close_fds=True)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "dry_run": False,
+            "detail": "Codex 已在运行（窗口已唤起）；它的代理环境在启动时已固定，"
+                      "要换成当前端口请完全退出 Codex 后再由守卫打开（%s）" % note,
+        }
+
+    exe = _find_codex_exe()
+    launch_error = ""
+    if exe:
+        try:
+            proc = subprocess.Popen(
+                [exe], env=env, cwd=os.path.dirname(exe), close_fds=True
+            )
+        except Exception as exc:
+            launch_error = "直接启动 Codex 失败：%s" % exc
+        else:
+            time.sleep(_LAUNCH_SETTLE)
+            if proc.poll() is None:
+                return {"ok": True, "dry_run": False,
+                        "detail": "Codex 已打开（%s；不写全局环境变量）" % note}
+            launch_error = "Codex 直接启动后立刻退出（返回码 %s）" % proc.returncode
+    else:
+        launch_error = "找不到 Codex 的安装位置"
+
+    # Fallback: activate the MSIX app via Explorer. Explorer does not receive
+    # our injected environment, so Codex gets no proxy variables this way; we
+    # tell the user honestly instead of writing global variables.
     try:
         subprocess.Popen(["explorer.exe", CODEX_AUMID], close_fds=True)
-        return {"ok": True, "dry_run": False, "detail": "Codex 已打开"}
+        return {"ok": True, "dry_run": False,
+                "detail": "已通过系统激活器打开 Codex（%s）；这种方式无法注入代理环境变量，"
+                          "若 Codex 连不上请检查代理或改用 TUN/系统代理" % launch_error}
     except Exception as exc:
         try:
             subprocess.Popen(["explorer.exe", _find_codex_aumid()], close_fds=True)
-            return {"ok": True, "dry_run": False, "detail": "Codex 已打开（走兜底 AppID）"}
+            return {"ok": True, "dry_run": False,
+                    "detail": "已通过系统激活器打开 Codex（兜底 AppID；%s）；未能注入代理环境变量"
+                              % launch_error}
         except Exception:
             return {"ok": False, "dry_run": False, "detail": "打不开 Codex：%s" % exc}

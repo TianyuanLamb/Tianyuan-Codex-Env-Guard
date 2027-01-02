@@ -33,6 +33,7 @@
     title: $("verdict-title"), desc: $("verdict-desc"),
     pills: $("verdict-pills"), items: $("items"), advice: $("advice"),
     checkedAt: $("checked-at"), btnCheck: $("btn-check"), btnOpen: $("btn-open"),
+    btnClean: $("btn-clean"),
     toast: $("toast")
   };
 
@@ -66,9 +67,10 @@
     els.emote.src = src;
   }
 
-  function setButtons(checkEnabled, openEnabled) {
+  function setButtons(checkEnabled, openEnabled, cleanEnabled) {
     els.btnCheck.disabled = !checkEnabled;
     els.btnOpen.disabled = !openEnabled;
+    els.btnClean.disabled = !cleanEnabled;
   }
 
   function renderLoading() {
@@ -82,7 +84,7 @@
     els.items.innerHTML =
       '<li class="placeholder"><span class="spinner">' + ICONS.spinner +
       '</span><span>正在逐项检测，稍等一下……</span></li>';
-    setButtons(false, false);
+    setButtons(false, false, false);
   }
 
   function renderItem(item) {
@@ -126,7 +128,9 @@
     }
 
     els.items.innerHTML = (result.items || []).map(renderItem).join("");
-    setButtons(true, !!result.pass);
+    var globalEnv = (result.proxy && result.proxy.global) || {};
+    var cleanEnabled = !!(globalEnv.polluted && globalEnv.polluted.length) || !globalEnv.checked;
+    setButtons(true, !!result.pass, cleanEnabled);
   }
 
   function renderError(message) {
@@ -141,7 +145,7 @@
       '<div class="item-main"><div class="item-title">检测接口出错</div>' +
       '<div class="item-detail">' + esc(message || "没有收到回应") + "</div></div>" +
       '<span class="pill bad status">失败</span></li>';
-    setButtons(true, false);
+    setButtons(true, false, false);
   }
 
   function request(path) {
@@ -186,8 +190,23 @@
     });
   }
 
+  function runCleanup() {
+    if (busy) return;
+    busy = true;
+    setButtons(false, false, false);
+    request("/api/cleanup").then(function (data) {
+      showToast(data.detail || (data.ok ? "已清理" : "清理失败"), !!data.ok);
+    }).catch(function (error) {
+      showToast(error.message || "清理失败", false);
+    }).then(function () {
+      busy = false;
+      runCheck(false);
+    });
+  }
+
   els.btnCheck.addEventListener("click", function () { runCheck(false); });
   els.btnOpen.addEventListener("click", function () { runCheck(true); });
+  els.btnClean.addEventListener("click", runCleanup);
 
   // Run a check automatically on page load: if the environment is fine, the server opens Codex too
   runCheck(false);
